@@ -1,0 +1,23 @@
+name: Family Ledger
+version: "0.4.6"
+slug: family_ledger
+description: 家庭账本服务器（小票同步、网页报表、Excel 导出），仅局域网
+url: https://github.com/VincentJWT/family-ledger-addon
+webui: http://[HOST]:[PORT:8787]/
+arch:
+  - amd64
+  - aarch64
+startup: services
+boot: auto
+ports:
+  8787/tcp: 8787
+ports_description:
+  8787/tcp: 家庭账本 API 与网页（仅局域网，不要做端口映射）
+options:
+  admin_password: ""
+  backup_nas_dir: ""
+schema:
+  admin_password: password
+  backup_nas_dir: str?
+map:
+  - share:rw
