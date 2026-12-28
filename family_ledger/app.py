@@ -1,4 +1,4 @@
-"""FamilyLedger home server (v0.4.6).
+"""FamilyLedger home server (v0.4.7).
 
 FastAPI + SQLite (WAL). LAN-only by deployment (HA add-on / docker-compose
 binds the LAN port; never port-forward). Amounts are integer cents.
@@ -54,7 +54,7 @@ IMAGE_DIR = os.path.join(DATA_DIR, "images")
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "")
 os.makedirs(IMAGE_DIR, exist_ok=True)
 
-VERSION = "0.4.6"
+VERSION = "0.4.7"
 
 app = FastAPI(title="FamilyLedger", docs_url=None, redoc_url=None)
 
@@ -339,6 +339,20 @@ def sync_push(payload: SyncPush, authorization: str | None = Header(default=None
         conn.close()
 
 
+def _stored_id(conn, rid):
+    # Swift UUIDs are uppercase, web UUIDs lowercase. Preserve legacy keys.
+    try:
+        value = str(uuid.UUID(rid))
+    except (ValueError, TypeError, AttributeError):
+        return rid
+    if rid.lower() != value:
+        return rid
+    row = conn.execute("SELECT id FROM transactions WHERE id IN (?,?)"
+                       " ORDER BY id=? DESC LIMIT 1", (value, value.upper(), rid)).fetchone()
+    return row["id"] if row else rid
+
+
+
 def _sync_push_validated(conn, user_id, payload):
     accepted, suspects = [], []
     item_owners = {}
@@ -348,6 +362,7 @@ def _sync_push_validated(conn, user_id, payload):
         # simple legacy IDs are supported, but separators are never allowed.
         if not isinstance(rid, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", rid):
             raise HTTPException(422, "invalid record id")
+        rid = record["id"] = _stored_id(conn, rid)
         existing = conn.execute(
             "SELECT user_id,is_private FROM transactions WHERE id=?", (rid,)).fetchone()
         if existing and existing["user_id"] != user_id and (
@@ -444,6 +459,7 @@ def _sync_push_validated(conn, user_id, payload):
         audit(conn, user_id, "push", rid)
         accepted.append(rid)
     for rid in payload.deleted_ids:
+        rid = _stored_id(conn, rid)
         conn.execute(
             "UPDATE transactions SET deleted=1,server_updated_at=? WHERE id=? AND user_id=?",
             (now_iso(), rid, user_id))
@@ -488,9 +504,10 @@ def _record_payload(conn, row) -> dict:
 def sync_pull(since: str | None = None, authorization: str | None = Header(default=None)):
     device = device_from_header(authorization)
     conn = db()
+    watermark = now_iso()
     rows = _visible_records(conn, device["user_id"], since)
     records = [_record_payload(conn, r) for r in rows]
-    deleted_sql = "SELECT id FROM transactions WHERE deleted=1 AND user_id=?"
+    deleted_sql = "SELECT id FROM transactions WHERE deleted=1 AND (user_id=? OR is_private=0)"
     params: list = [device["user_id"]]
     if since:
         deleted_sql += " AND server_updated_at>?"
@@ -499,7 +516,7 @@ def sync_pull(since: str | None = None, authorization: str | None = Header(defau
     aggregates = _private_aggregates(conn, device["user_id"])
     conn.close()
     return {"records": records, "deleted_ids": deleted,
-            "private_aggregates": aggregates, "server_time": now_iso()}
+            "private_aggregates": aggregates, "server_time": watermark}
 
 
 @app.get("/records")
@@ -998,7 +1015,8 @@ def match_statement_lines(conn) -> int:
             continue
         candidates.sort(key=lambda c: -c[0])
         best_score, best_id = candidates[0]
-        if best_score == 0 and len(candidates) > 1:
+        if (best_score == 0 and (len(candidates) > 1 or line["amount_cents"] > 0)
+                or len(candidates) > 1 and candidates[1][0] == best_score):
             continue  # ambiguous: leave for manual review
         conn.execute(
             "UPDATE statement_lines SET matched_record_id=?,status='matched'"
@@ -1070,7 +1088,14 @@ def phase2_pull(authorization: str | None = Header(default=None)):
         "SELECT id,provider,utility_type,period_start,period_end,usage,"
         "usage_unit,amount_cents,due_date,account_last4,breakdown,deleted,"
         "updated_at FROM utility_bills ORDER BY due_date DESC,period_end DESC")]
-    result = {"budgets": budgets, "shopping": shopping,
+    monthly = {row["month"]: {"income": row["inc"], "expense": row["exp"]}
+               for row in conn.execute(
+                   "SELECT substr(date,1,7) AS month,"
+                   " SUM(CASE WHEN type='收入' THEN total_cents ELSE 0 END) inc,"
+                   " SUM(CASE WHEN type='支出' THEN total_cents ELSE 0 END) exp"
+                   " FROM transactions WHERE deleted=0 GROUP BY substr(date,1,7)"
+                   " ORDER BY month DESC LIMIT 12")}
+    result = {"monthly": monthly, "budgets": budgets, "shopping": shopping,
               "consumables": consumables, "utilities": utilities,
               "subscriptions": compute_subscriptions(conn),
               "reconciliation": reconciliation_summary(conn),
@@ -1139,7 +1164,7 @@ def phase2_push(payload: Phase2Push,
             "deleted=excluded.deleted,updated_at=excluded.updated_at",
             (rid, str(item.get("name", "")),
              str(item.get("last_purchase_date", ""))[:10],
-             float(item.get("qty") or 1), cycle,
+             float(1 if item.get("qty") is None else item["qty"]), cycle,
              _expected_runout(item.get("last_purchase_date", ""), cycle,
                               item.get("expected_runout", "")),
              1 if item.get("deleted") else 0, updated))
@@ -1798,12 +1823,11 @@ def parse_statement_csv(text: str, account_label: str = "",
             if amount is None:
                 continue
             txn_type = str(row.get(type_col, "")).lower() if type_col else ""
-            if amount > 0 and any(k in txn_type for k in
-                                  ("debit", "purchase", "withdrawal")):
-                amount = -amount
-            elif amount < 0 and any(k in txn_type for k in
-                                    ("credit", "deposit", "refund")):
-                amount = -amount
+            kind = txn_type.strip()
+            if kind == "dr" or any(k in kind for k in ("debit", "purchase", "withdrawal")):
+                amount = -abs(amount)
+            elif kind == "cr" or any(k in kind for k in ("credit", "deposit", "refund")):
+                amount = abs(amount)
         if amount == 0:
             continue
         description = " ".join(str(row.get(c, "") or "") for c in desc_cols)
@@ -1949,7 +1973,9 @@ def _parse_td_deposit_statement(text, account_label, account_last4):
             ambiguous = False
         else:
             dlow = " " + description.lower()
-            if any(k in dlow for k in _TD_WITHDRAW_HINTS):
+            if re.search(r"\b(payroll|salary|pay dep|canada ei|payment received|refund|tfr-fr)\b", dlow):
+                signed, ambiguous = amount, False
+            elif any(k in dlow for k in _TD_WITHDRAW_HINTS):
                 signed, ambiguous = -amount, False
             elif any(k in dlow for k in _TD_DEPOSIT_HINTS):
                 signed = amount
@@ -2047,9 +2073,12 @@ def parse_statement_pdf_text(text: str, account_label: str = "",
             continue
         upper = amt_s.upper()
         if "CR" not in upper and "DR" not in upper and amount > 0:
-            if not any(k in description.lower() for k in (
-                    "payment", "credit", "refund", "deposit", "payroll",
-                    "salary", "e-transfer", "interac", "rebate")):
+            desc = description.lower()
+            incoming = re.search(
+                r"\b(refund|deposit|payroll|salary|rebate|cash\s?back|payment received|"
+                r"payment\s*-?\s*thank you|tfr-fr|received|incoming|credit memo|canada ei)\b", desc)
+            outgoing = re.search(r"\b(sent|send|outgoing|withdrawal|purchase|tfr-to)\b", desc)
+            if not incoming or outgoing:
                 amount = -amount
         balance = _cents_from_str(bal_s) if bal_s else None
         result.append(_statement_line(
@@ -2077,37 +2106,50 @@ def import_statement_lines(conn, lines: list[dict]) -> tuple[int, int]:
 
 def _income_category(description: str) -> str:
     low = description.lower()
-    if "government" in low:
-        return "政府补贴"
-    if any(k in low for k in ("payroll", "salary", "wages", "direct deposit")):
-        return "工资"
-    if any(k in low for k in ("refund", "rebate", "cashback", "cash back")):
+    if re.search(r"\b(refunds?|rebate|cash\s?back|return credit|reversal)\b", low):
         return "退款返现"
-    return "其他收入"  # e-transfer / deposit / government / other
+    if re.search(r"\b(payroll|salary|wages?|pay dep(?:osit)?|paycheque)\b", low):
+        return "工资"
+    if re.search(r"\b(canada (?:ei|ccb|gst|gsthst|cpp|oas)|employment insurance|child benefit|government benefit|ei benefits?)\b", low):
+        return "政府补贴"
+    return "其他收入"
 
 
-def create_record_from_statement_line(conn, line) -> str:
+BOOKING_OPTIONS = {name: (kind, name) for kind, group in (
+    ("收入", DEFAULT_CATEGORIES[13:19]), ("转账", DEFAULT_CATEGORIES[19:]),
+    ("支出", DEFAULT_CATEGORIES[:13])) for name in group}
+
+
+def _statement_booking(line):
+    low = line["description"].lower()
+    label = (line["account_label"] or "").lower()
+    incoming = line["amount_cents"] > 0
+    card = any(k in label for k in ("信用卡", "visa", "mastercard", "amex", "credit card"))
+    if (re.search(r"\b(tfr[- ]to c/c|credit card payment|payment\s*-?\s*thank you)\b", low)
+            or (incoming and card and re.search(r"\bpayment (?:received|from|thank)\b", low))):
+        return "转账", "信用卡还款"
+    if re.search(r"\b(tfr[- ](?:fr|to)|transfer between accounts|internal transfer|own account transfer)\b", low):
+        return "转账", "账户互转"
+    if incoming:
+        return "收入", _income_category(low)
+    return "支出", "其他"
+
+
+def _booking_select(line):
+    suggested = _statement_booking(line)
+    options = "".join(
+        f"<option value='{name}'{' selected' if pair == suggested else ''}>{pair[0]} · {name}</option>"
+        for name, pair in BOOKING_OPTIONS.items())
+    return f"<select name='booking' aria-label='确认收支和分类'>{options}</select>"
+
+
+def create_record_from_statement_line(conn, line, booking="auto") -> str:
     """One-click: turn an unmatched statement line into a ledger record."""
     merchant = re.sub(r"^(pos|debit|purchase|visa|mastercard|interac|eft|pap)\b"
                       r"[\s\-:]*", "", line["description"], flags=re.IGNORECASE)
     merchant = merchant.replace("••••", "").strip(" -")[:60] or "银行流水"
     amount = line["amount_cents"]
-    desc_low = line["description"].lower()
-    label_low = (line["account_label"] or "").lower()
-    is_card_payment = (
-        ("tfr-to c/c" in desc_low or "credit card payment" in desc_low
-         or "payment - thank you" in desc_low
-         or "payment received" in desc_low)
-        or (amount > 0 and "payment" in desc_low and any(
-            k in label_low for k in ("信用卡", "visa", "mastercard", "amex"))))
-    if is_card_payment:
-        # paying a credit card moves money between own accounts,
-        # it is not new spending/income
-        type_, category = "转账", "信用卡还款"
-    elif amount > 0:
-        type_, category = "收入", _income_category(line["description"])
-    else:
-        type_, category = "支出", "其他"
+    type_, category = _statement_booking(line) if booking == "auto" else BOOKING_OPTIONS[booking]
     rid = _insert_transaction(
         conn, _first_user_id(conn), type_, merchant, line["date"],
         abs(amount), category, "银行对账", line["account_last4"],
@@ -2428,7 +2470,7 @@ def reconcile_page(request: Request):
         f"<td class='r {'pos' if r['amount_cents'] > 0 else 'neg'}'>"
         f"{_money(r['amount_cents'])}</td>"
         f"<td><form method='post' action='/web/reconcile/create/{r['id']}'>"
-        "<button class='small'>一键记账</button></form></td></tr>"
+        f"{_booking_select(r)}<button class='small'>确认记账</button></form></td></tr>"
         for r in unmatched)
     matched_rows = "".join(
         f"<tr><td>{html.escape(r['date'])}</td>"
@@ -2447,8 +2489,7 @@ def reconcile_page(request: Request):
 {summary_card('❓ 银行有、账本没有', summary['unmatched'], 'neg')}
 {summary_card('📒 账本有、银行没有', summary['ledger_only'])}</div>
 <p class='muted'>自动匹配规则：金额相等（分收入/支出）+ 日期相差 3 天内 +
-商家名称相近。未对上的流水可一键记账：正数按收入（工资/退款/其他收入自动识别），
-负数按支出「其他」，记完可在手机上改分类。</p>
+商家名称相近。请核对建议的收支方向和分类再确认。账户互转和还信用卡不计收入，普通存款默认归入其他收入。</p>
 <div class='card' style='margin-top:16px'><h2>未对上的银行流水</h2>
 <table><tr><th>日期</th><th>描述</th><th class='r'>金额</th><th></th></tr>
 {unmatched_rows or "<tr><td colspan=4 class='muted'>全部对上了 🎉</td></tr>"}</table></div>
@@ -2462,20 +2503,49 @@ def reconcile_page(request: Request):
 
 
 @app.post("/web/reconcile/create/{line_id}")
-def reconcile_create(line_id: str, request: Request):
+def reconcile_create(line_id: str, request: Request, booking: str = Form("auto")):
     require_admin(request)
+    if booking != "auto" and booking not in BOOKING_OPTIONS:
+        raise HTTPException(422, "unknown booking category")
     conn = db()
-    line = conn.execute("SELECT * FROM statement_lines WHERE id=?",
-                        (line_id,)).fetchone()
-    if line is None:
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        line = conn.execute("SELECT * FROM statement_lines WHERE id=?", (line_id,)).fetchone()
+        if line is None:
+            raise HTTPException(404, "statement line not found")
+        if line["status"] == "unmatched":
+            create_record_from_statement_line(conn, line, booking)
+            audit(conn, None, "reconcile_create", line_id)
+            conn.commit()
+    finally:
         conn.close()
-        raise HTTPException(404, "statement line not found")
-    if line["status"] != "matched":
-        create_record_from_statement_line(conn, line)
-        audit(conn, None, "reconcile_create", line_id)
-        conn.commit()
-    conn.close()
     return RedirectResponse("/web/reconcile", status_code=303)
+
+
+def _allocate_expense(totals, row):
+    """Assign confirmed lines once. Tax and unclassified amounts stay with the receipt."""
+    key = "私密支出" if row["is_private"] else row["category"]
+    rest = row["total_cents"]
+    split = {}
+    if not row["is_private"]:
+        for item in json.loads(row["payload_json"]).get("items") or []:
+            category = item.get("category")
+            if category not in DEFAULT_CATEGORIES[:13]:
+                continue
+            amount = int(item.get("amountCents", 0))
+            if amount <= 0:
+                continue
+            if amount > rest:
+                split.clear()
+                rest = row["total_cents"]
+                break
+            split[category] = split.get(category, 0) + amount
+            rest -= amount
+    if rest:
+        split[key] = split.get(key, 0) + rest
+    for category, amount in split.items():
+        totals[category] = totals.get(category, 0) + amount
+
 
 
 @app.get("/web/budgets", response_class=HTMLResponse)
@@ -2489,11 +2559,9 @@ def budgets_page(request: Request):
         "SELECT * FROM budgets")}
     spent = {}
     for r in conn.execute(
-            "SELECT category,is_private,SUM(total_cents) s FROM transactions"
-            " WHERE deleted=0 AND type='支出' AND substr(date,1,7)=?"
-            " GROUP BY category,is_private", (month,)):
-        key = "私密支出" if r["is_private"] else r["category"]
-        spent[key] = spent.get(key, 0) + r["s"]
+            "SELECT category,is_private,total_cents,payload_json FROM transactions"
+            " WHERE deleted=0 AND type='支出' AND substr(date,1,7)=?", (month,)):
+        _allocate_expense(spent, r)
     conn.close()
     categories = sorted(set(DEFAULT_CATEGORIES[:13]) | set(budgets))
     options = "".join(f"<option>{html.escape(c)}</option>" for c in categories)
@@ -2672,10 +2740,9 @@ def _render_dashboard(conn, month: str) -> str:
     by_cat: dict[str, int] = {}
     daily: dict[int, int] = {}
     for r in conn.execute(
-            "SELECT category,is_private,date,total_cents FROM transactions"
+            "SELECT category,is_private,date,total_cents,payload_json FROM transactions"
             " WHERE deleted=0 AND type='支出' AND substr(date,1,7)=?", (month,)):
-        key = "私密支出" if r["is_private"] else r["category"]
-        by_cat[key] = by_cat.get(key, 0) + r["total_cents"]
+        _allocate_expense(by_cat, r)
         try:
             day = int(r["date"][8:10])
             daily[day] = daily.get(day, 0) + r["total_cents"]
