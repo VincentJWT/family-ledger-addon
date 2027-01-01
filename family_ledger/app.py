@@ -1,4 +1,4 @@
-"""FamilyLedger home server (v0.4.7).
+"""FamilyLedger home server (v0.4.8).
 
 FastAPI + SQLite (WAL). LAN-only by deployment (HA add-on / docker-compose
 binds the LAN port; never port-forward). Amounts are integer cents.
@@ -38,7 +38,6 @@ import threading
 import time
 import shutil
 import tempfile
-import traceback
 import uuid
 import zipfile
 from datetime import date, datetime, timedelta, timezone
@@ -54,37 +53,34 @@ IMAGE_DIR = os.path.join(DATA_DIR, "images")
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "")
 os.makedirs(IMAGE_DIR, exist_ok=True)
 
-VERSION = "0.4.7"
+VERSION = "0.4.8"
 
 app = FastAPI(title="FamilyLedger", docs_url=None, redoc_url=None)
 
 
-@app.exception_handler(Exception)
-async def unhandled_exception_handler(request: Request, exc: Exception):
-    """Last resort: JSON 500 instead of a dropped connection.
+@app.middleware("http")
+async def private_responses(request: Request, call_next):
+    try:
+        response = await call_next(request)
+    except Exception as exc:
+        # Avoid logging request data, financial details or exception messages.
+        print(f"[FamilyLedger] request failed: {type(exc).__name__}", flush=True)
+        response = JSONResponse(status_code=500, content={
+            "detail": "服务器内部错误，请查看服务器日志后重试"})
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
-    A bare crash (e.g. sqlite 'database is locked' during /pair) used to
-    surface on the phone as NSURLError -1005 'connection lost' with no
-    hint. Log the full traceback for the add-on log, answer JSON.
-    HTTPException keeps its own handler (401/403/... unchanged).
-    """
-    print(f"[FamilyLedger] unhandled error on {request.method} "
-          f"{request.url.path}: {exc!r}", flush=True)
-    traceback.print_exception(type(exc), exc, exc.__traceback__)
-    return JSONResponse(
-        status_code=500,
-        content={"detail": "服务器内部错误，请查看服务器日志后重试"})
 
-# One-time pairing code (hashed, expiring). Printed to log at startup and
-# visible/regenerable on /admin. Regenerated after each successful pair.
+# Only the signed-in admin generates a code. A successful pair consumes it.
 _pairing = {"hash": "", "expires": 0.0}
+_pair_lock = threading.RLock()
 
 
 def _new_pairing_code() -> str:
     code = f"{secrets.randbelow(1000000):06d}"
-    _pairing["hash"] = hashlib.sha256(code.encode()).hexdigest()
-    _pairing["expires"] = time.time() + 30 * 60
-    print(f"[FamilyLedger] 配对码 (30 分钟内有效): {code}", flush=True)
+    with _pair_lock:
+        _pairing["hash"] = hashlib.sha256(code.encode()).hexdigest()
+        _pairing["expires"] = time.time() + 30 * 60
     return code
 
 
@@ -178,16 +174,11 @@ def server_id() -> str:
 
     Stored in the settings table, so it is stable across restarts and
     travels with ledger.db backups/restores; a fresh database gets a
-    fresh id. INSERT OR IGNORE + re-read keeps concurrent first calls
-    (or a race with init_db seeding) on a single value.
+    fresh id. init_db seeds it on startup and after restore. Health checks
+    must stay read-only even while another connection is importing data.
     """
     conn = db()
     try:
-        conn.execute("CREATE TABLE IF NOT EXISTS settings("
-                     "key TEXT PRIMARY KEY, value TEXT)")
-        conn.execute("INSERT OR IGNORE INTO settings(key,value)"
-                     " VALUES('server_id',?)", (str(uuid.uuid4()),))
-        conn.commit()
         row = conn.execute(
             "SELECT value FROM settings WHERE key='server_id'").fetchone()
         return row["value"]
@@ -217,7 +208,6 @@ def audit(conn, user_id, action, detail=""):
 @app.on_event("startup")
 def startup() -> None:
     init_db()
-    _new_pairing_code()
     threading.Thread(target=_nightly_backup_loop, daemon=True).start()
 
 
@@ -232,7 +222,7 @@ def _nightly_backup_loop() -> None:
                 from backup import run_backup
                 run_backup(DATA_DIR)
             except Exception as exc:  # keep server alive
-                print(f"[FamilyLedger] backup failed: {exc}", flush=True)
+                print(f"[FamilyLedger] backup failed: {type(exc).__name__}", flush=True)
 
 
 # ---------------------------------------------------------------- auth
@@ -259,7 +249,7 @@ def require_admin(request: Request) -> None:
     if not ADMIN_PASSWORD:
         raise HTTPException(503, "ADMIN_PASSWORD not set on server")
     cookie = request.cookies.get("fl_admin", "")
-    if not hmac.compare_digest(cookie, _admin_cookie_value()):
+    if not hmac.compare_digest(cookie.encode(), _admin_cookie_value().encode()):
         raise HTTPException(401, "admin login required")
 
 
@@ -286,12 +276,17 @@ def health():
 
 @app.post("/pair")
 def pair(req: PairRequest):
+    with _pair_lock:
+        return _pair_locked(req)
+
+
+def _pair_locked(req: PairRequest):
     # Tolerate codes typed/copied as "123 456" or "123-456".
     code = re.sub(r"[\s\-–—－]+", "", req.code or "")
     code_hash = hashlib.sha256(code.encode()).hexdigest()
     if (not _pairing["hash"] or time.time() > _pairing["expires"]
             or not hmac.compare_digest(code_hash, _pairing["hash"])):
-        raise HTTPException(403, "配对码无效或已过期，请在服务器日志或 /admin 查看新码")
+        raise HTTPException(403, "配对码无效或已过期，请在网页管理页生成新码")
     name = req.user_name.strip()
     if not name:
         raise HTTPException(422, "user_name required")
@@ -312,7 +307,7 @@ def pair(req: PairRequest):
         conn.commit()
     finally:
         conn.close()  # never leak a write transaction on error (db lock)
-    _new_pairing_code()  # one-time: rotate immediately
+    _pairing.update(hash="", expires=0.0)
     return {"token": token, "user_name": name,
             "server_id": server_id(), "version": VERSION}
 
@@ -570,7 +565,7 @@ def login_page():
 async def login(request: Request):
     form = await request.form()
     if not ADMIN_PASSWORD or not hmac.compare_digest(
-            str(form.get("password", "")), ADMIN_PASSWORD):
+            str(form.get("password", "")).encode(), ADMIN_PASSWORD.encode()):
         return HTMLResponse("密码错误 <a href='/login'>重试</a>", status_code=401)
     resp = RedirectResponse("/", status_code=303)
     resp.set_cookie("fl_admin", _admin_cookie_value(), httponly=True,
@@ -620,7 +615,7 @@ def admin_page(request: Request):
 <body style='font-family:sans-serif;max-width:720px;margin:24px auto;padding:0 12px'>
 <h2>管理</h2><p><a href='/'>← 返回账本</a></p>
 <h3>配对新手机</h3>
-<p>配对码只在生成时显示一次（服务器日志里也有）。点下面生成新码，30 分钟内在手机 App 设置里输入，配对成功后旧码立即失效。</p>
+<p>配对码只在生成时显示一次。点下面生成新码，30 分钟内在手机 App 设置里输入，配对成功后旧码立即失效。</p>
 <form method='post' action='/admin/pair-code'><button>生成新配对码</button></form>
 <h3>设备</h3><table border='1' cellspacing='0' cellpadding='6' width='100%'>
 <tr><th>用户</th><th>设备</th><th>配对日期</th><th>状态</th><th></th></tr>{rows}</table>
@@ -728,7 +723,7 @@ async def admin_restore(request: Request, file: UploadFile = File(...)):
             from backup import run_backup
             run_backup(DATA_DIR)
         except Exception as exc:
-            print(f"[FamilyLedger] pre-restore backup failed: {exc}", flush=True)
+            print(f"[FamilyLedger] pre-restore backup failed: {type(exc).__name__}", flush=True)
             raise HTTPException(503, "恢复前安全备份失败，已取消恢复")
         os.makedirs(IMAGE_DIR, exist_ok=True)
         for suffix in ("", "-wal", "-shm"):

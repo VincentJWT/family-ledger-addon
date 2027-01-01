@@ -11,5 +11,5 @@ env["ADMIN_PASSWORD"] = opts.get("admin_password") or ""
 env["BACKUP_NAS_DIR"] = opts.get("backup_nas_dir") or ""
 if not env["ADMIN_PASSWORD"]:
     raise SystemExit("FamilyLedger: configure admin_password before starting.")
-os.execvpe("uvicorn", ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8787"], env)
+os.execvpe("uvicorn", ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8787", "--no-access-log"], env)
 PY
