@@ -1,4 +1,4 @@
-"""FamilyLedger home server (v0.4.8).
+"""FamilyLedger home server (v0.4.9).
 
 FastAPI + SQLite (WAL). LAN-only by deployment (HA add-on / docker-compose
 binds the LAN port; never port-forward). Amounts are integer cents.
@@ -18,6 +18,10 @@ v0.4.4 fixes Direct Energy combined electricity+gas and EPCOR water
 bill parsing (amount/due/bill dates, per-fuel charges and usages,
 reading-date period) and PDF extraction for RC4-encrypted bills with
 an empty user password (decrypt("") + strict/non-strict retry).
+v0.4.9 (includes the 0.4.8 add-on-only fixes, backported to this source):
+pairing/login rate limiting, stale-push rejection by updatedAt, receipt
+image/OCR changes included in the idempotency hash, image hashes in pull
+payloads, and a locked restore that removes images absent from the backup.
 v0.4.5 adds a column-aware TD deposit-account PDF statement parser
 (layout-preserved extraction so Withdrawals/Deposits columns decide
 the sign; bare NOV30 dates with year from the statement period).
@@ -53,7 +57,7 @@ IMAGE_DIR = os.path.join(DATA_DIR, "images")
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "")
 os.makedirs(IMAGE_DIR, exist_ok=True)
 
-VERSION = "0.4.8"
+VERSION = "0.4.9"
 
 app = FastAPI(title="FamilyLedger", docs_url=None, redoc_url=None)
 
@@ -75,12 +79,66 @@ async def private_responses(request: Request, call_next):
 _pairing = {"hash": "", "expires": 0.0}
 _pair_lock = threading.RLock()
 
+# Brute-force guard for /pair and /login. Failures are counted per source
+# IP (plus a global counter for the single shared pairing code); after a
+# few failures the source is locked out with exponential backoff. A
+# success (or the admin generating a fresh pairing code) clears it.
+_auth_lock = threading.Lock()
+_auth_failures: dict = {}  # (scope, ip) -> {"fails": [ts], "locked_until": ts}
+_AUTH_WINDOW = 600.0
+
+
+def _client_ip(request: Request | None) -> str:
+    return request.client.host if request is not None and request.client else "?"
+
+
+def _auth_check(scope: str, ip: str) -> None:
+    now = time.time()
+    with _auth_lock:
+        state = _auth_failures.get((scope, ip))
+        if state and state["locked_until"] > now:
+            wait = int(state["locked_until"] - now) + 1
+            raise HTTPException(
+                429, f"尝试次数过多，请 {wait} 秒后再试",
+                headers={"Retry-After": str(wait)})
+
+
+def _auth_failed(scope: str, ip: str, limit: int = 5) -> None:
+    now = time.time()
+    with _auth_lock:
+        state = _auth_failures.setdefault(
+            (scope, ip), {"fails": [], "locked_until": 0.0})
+        state["fails"] = [t for t in state["fails"]
+                          if now - t < _AUTH_WINDOW] + [now]
+        if len(state["fails"]) >= limit:
+            backoff = min(900.0, 60.0 * 2 ** (len(state["fails"]) - limit))
+            state["locked_until"] = now + backoff
+
+
+def _auth_ok(scope: str, ip: str) -> None:
+    with _auth_lock:
+        _auth_failures.pop((scope, ip), None)
+
+
+# Set while /admin/restore swaps the database/images; sync writes get a
+# retryable 503 instead of writing into a half-restored ledger.
+_restoring = threading.Event()
+_restore_lock = threading.Lock()
+
+
+def _require_not_restoring() -> None:
+    if _restoring.is_set():
+        raise HTTPException(503, "服务器正在恢复备份，请稍后重试同步")
+
 
 def _new_pairing_code() -> str:
     code = f"{secrets.randbelow(1000000):06d}"
     with _pair_lock:
         _pairing["hash"] = hashlib.sha256(code.encode()).hexdigest()
         _pairing["expires"] = time.time() + 30 * 60
+    with _auth_lock:
+        for key in [k for k in _auth_failures if k[0] == "pair"]:
+            del _auth_failures[key]
     return code
 
 
@@ -275,17 +333,23 @@ def health():
 
 
 @app.post("/pair")
-def pair(req: PairRequest):
+def pair(req: PairRequest, request: Request):
+    _require_not_restoring()
+    ip = _client_ip(request)
+    _auth_check("pair", ip)
+    _auth_check("pair", "*")
     with _pair_lock:
-        return _pair_locked(req)
+        return _pair_locked(req, ip)
 
 
-def _pair_locked(req: PairRequest):
+def _pair_locked(req: PairRequest, ip: str = "?"):
     # Tolerate codes typed/copied as "123 456" or "123-456".
     code = re.sub(r"[\s\-–—－]+", "", req.code or "")
     code_hash = hashlib.sha256(code.encode()).hexdigest()
     if (not _pairing["hash"] or time.time() > _pairing["expires"]
             or not hmac.compare_digest(code_hash, _pairing["hash"])):
+        _auth_failed("pair", ip)
+        _auth_failed("pair", "*", limit=20)
         raise HTTPException(403, "配对码无效或已过期，请在网页管理页生成新码")
     name = req.user_name.strip()
     if not name:
@@ -308,20 +372,50 @@ def _pair_locked(req: PairRequest):
     finally:
         conn.close()  # never leak a write transaction on error (db lock)
     _pairing.update(hash="", expires=0.0)
+    _auth_ok("pair", ip)
+    _auth_ok("pair", "*")
     return {"token": token, "user_name": name,
             "server_id": server_id(), "version": VERSION}
 
 
+def _image_hashes(record: dict) -> list:
+    """sha256 of each pushed receipt image (empty list = no image update)."""
+    hashes = []
+    for b64 in record.get("imagesBase64") or []:
+        try:
+            hashes.append(hashlib.sha256(base64.b64decode(b64)).hexdigest())
+        except Exception:
+            hashes.append("invalid")
+    return hashes
+
+
 def _content_hash(record: dict) -> str:
-    keys = ["type", "merchant", "date", "totalCents", "taxCents", "category",
-            "isPrivate", "cardLast4", "note", "items"]
-    canonical = json.dumps({k: record.get(k) for k in keys},
-                           sort_keys=True, ensure_ascii=False)
+    # Everything a re-push could legitimately change, including OCR text
+    # and receipt image bytes: a same-amount record with a replaced photo
+    # or corrected OCR must not be swallowed as an idempotent re-push.
+    keys = ["type", "merchant", "date", "totalCents", "taxCents",
+            "subtotalCents", "category", "isPrivate", "source", "cardLast4",
+            "note", "items", "ocrText", "rawMerchant"]
+    canonical = json.dumps(
+        {**{k: record.get(k) for k in keys},
+         "imageHashes": _image_hashes(record)},
+        sort_keys=True, ensure_ascii=False)
     return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+def _parse_ts(value) -> datetime | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
 
 
 @app.post("/sync/push")
 def sync_push(payload: SyncPush, authorization: str | None = Header(default=None)):
+    _require_not_restoring()
     device = device_from_header(authorization)
     user_id = device["user_id"]
     conn = db()
@@ -349,7 +443,7 @@ def _stored_id(conn, rid):
 
 
 def _sync_push_validated(conn, user_id, payload):
-    accepted, suspects = [], []
+    accepted, suspects, stale = [], [], []
     item_owners = {}
     for record in payload.records:
         rid = record.get("id")
@@ -383,6 +477,21 @@ def _sync_push_validated(conn, user_id, payload):
                 and not existing["deleted"]:
             accepted.append(rid)  # idempotent re-push
             continue
+        if existing is not None:
+            # Last-writer-wins by the client's updatedAt: an older edit
+            # must not overwrite a newer one (or resurrect a record
+            # deleted after it). Report it as stale instead of accepted
+            # so the client pulls the server copy instead of marking its
+            # older edit synced and silently losing the newer one.
+            incoming_ts = _parse_ts(record.get("updatedAt")
+                                    or record.get("createdAt"))
+            existing_ts = _parse_ts(
+                existing["server_updated_at"] if existing["deleted"]
+                else existing["updated_at"])
+            if incoming_ts and existing_ts and incoming_ts < existing_ts:
+                stale.append({"id": rid,
+                              "serverUpdatedAt": existing["updated_at"]})
+                continue
         # Duplicate suspect: same merchant/date/total from another user.
         date_day = str(record.get("date", ""))[:10]
         dup = conn.execute(
@@ -439,7 +548,11 @@ def _sync_push_validated(conn, user_id, payload):
                  record.get("date", now_iso()), record.get("note", "")))
         images = record.get("imagesBase64") or []
         if images:
+            old_files = [r["image_file"] for r in conn.execute(
+                "SELECT image_file FROM receipts WHERE transaction_id=?",
+                (rid,)).fetchall()]
             conn.execute("DELETE FROM receipts WHERE transaction_id=?", (rid,))
+            new_files = []
             for i, b64 in enumerate(images):
                 try:
                     data = base64.b64decode(b64)
@@ -448,9 +561,16 @@ def _sync_push_validated(conn, user_id, payload):
                 fname = f"{rid}_{i}.jpg"
                 with open(os.path.join(IMAGE_DIR, fname), "wb") as fh:
                     fh.write(data)
+                new_files.append(fname)
                 conn.execute(
                     "INSERT INTO receipts(transaction_id,image_file,ocr_text) VALUES(?,?,?)",
                     (rid, fname, record.get("ocrText", "")))
+            for fname in old_files:
+                if fname not in new_files:
+                    try:
+                        os.remove(os.path.join(IMAGE_DIR, fname))
+                    except FileNotFoundError:
+                        pass
         audit(conn, user_id, "push", rid)
         accepted.append(rid)
     for rid in payload.deleted_ids:
@@ -460,7 +580,8 @@ def _sync_push_validated(conn, user_id, payload):
             (now_iso(), rid, user_id))
         audit(conn, user_id, "delete", rid)
     conn.commit()
-    return {"accepted": accepted, "duplicate_suspects": suspects, "server_time": now_iso()}
+    return {"accepted": accepted, "duplicate_suspects": suspects,
+            "stale": stale, "server_time": now_iso()}
 
 
 def _visible_records(conn, user_id: int, since: str | None):
@@ -492,6 +613,16 @@ def _record_payload(conn, row) -> dict:
     payload["imageFiles"] = [r["image_file"] for r in conn.execute(
         "SELECT image_file FROM receipts WHERE transaction_id=? ORDER BY id",
         (row["id"],)).fetchall()]
+    # Parallel content hashes so phones can tell a replaced receipt photo
+    # from the one they already downloaded (same filename, new bytes).
+    payload["imageHashes"] = []
+    for fname in payload["imageFiles"]:
+        try:
+            with open(os.path.join(IMAGE_DIR, fname), "rb") as fh:
+                payload["imageHashes"].append(
+                    hashlib.sha256(fh.read()).hexdigest())
+        except FileNotFoundError:
+            payload["imageHashes"].append("")
     return payload
 
 
@@ -563,10 +694,14 @@ def login_page():
 
 @app.post("/login")
 async def login(request: Request):
+    ip = _client_ip(request)
+    _auth_check("login", ip)
     form = await request.form()
     if not ADMIN_PASSWORD or not hmac.compare_digest(
             str(form.get("password", "")).encode(), ADMIN_PASSWORD.encode()):
+        _auth_failed("login", ip)
         return HTMLResponse("密码错误 <a href='/login'>重试</a>", status_code=401)
+    _auth_ok("login", ip)
     resp = RedirectResponse("/", status_code=303)
     resp.set_cookie("fl_admin", _admin_cookie_value(), httponly=True,
                     samesite="lax", max_age=30 * 24 * 3600)
@@ -703,40 +838,88 @@ async def admin_restore(request: Request, file: UploadFile = File(...)):
         if name != "ledger.db" and not re.fullmatch(
                 r"images/[A-Za-z0-9_-]{1,128}_[0-9]+\.jpg", name):
             raise HTTPException(422, f"备份里有不允许的文件: {name}")
-    with tempfile.TemporaryDirectory() as tmp:
-        db_tmp = os.path.join(tmp, "ledger.db")
-        with open(db_tmp, "wb") as fh:
-            fh.write(zf.read("ledger.db"))
-        check = sqlite3.connect(db_tmp)
-        try:
-            ok = check.execute("PRAGMA integrity_check").fetchone()[0]
-            tables = {r[0] for r in check.execute(
-                "SELECT name FROM sqlite_master WHERE type='table'")}
-        except sqlite3.DatabaseError:
-            raise HTTPException(422, "备份数据库损坏")
-        finally:
-            check.close()
-        if ok != "ok" or not {"users", "devices", "transactions"} <= tables:
-            raise HTTPException(422, "备份数据库不完整或不是家庭账本备份")
-        # Safety backup of current data before overwriting.
-        try:
-            from backup import run_backup
-            run_backup(DATA_DIR)
-        except Exception as exc:
-            print(f"[FamilyLedger] pre-restore backup failed: {type(exc).__name__}", flush=True)
-            raise HTTPException(503, "恢复前安全备份失败，已取消恢复")
-        os.makedirs(IMAGE_DIR, exist_ok=True)
-        for suffix in ("", "-wal", "-shm"):
+    if not _restore_lock.acquire(blocking=False):
+        raise HTTPException(409, "已有恢复正在进行")
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_tmp = os.path.join(tmp, "ledger.db")
+            with open(db_tmp, "wb") as fh:
+                fh.write(zf.read("ledger.db"))
+            check = sqlite3.connect(db_tmp)
             try:
-                os.remove(DB_PATH + suffix)
-            except FileNotFoundError:
-                pass
-        shutil.copyfile(db_tmp, DB_PATH)
-        for name in names:
-            if name.startswith("images/") and not name.endswith("/"):
-                with open(os.path.join(IMAGE_DIR, name[7:]), "wb") as fh:
-                    fh.write(zf.read(name))
-    init_db()
+                ok = check.execute("PRAGMA integrity_check").fetchone()[0]
+                tables = {r[0] for r in check.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'")}
+            except sqlite3.DatabaseError:
+                raise HTTPException(422, "备份数据库损坏")
+            finally:
+                check.close()
+            if ok != "ok" or not {"users", "devices", "transactions"} <= tables:
+                raise HTTPException(422, "备份数据库不完整或不是家庭账本备份")
+            # Extract and verify every image before touching live data.
+            new_images = os.path.join(tmp, "new_images")
+            os.makedirs(new_images)
+            for name in names:
+                if name.startswith("images/") and not name.endswith("/"):
+                    with open(os.path.join(new_images, name[7:]), "wb") as fh:
+                        fh.write(zf.read(name))
+            # Quiesce sync writes for the whole restore, safety backup
+            # included, so nothing lands between backup and swap.
+            _restoring.set()
+            # Safety backup of current data before overwriting.
+            try:
+                from backup import run_backup
+                run_backup(DATA_DIR)
+            except Exception as exc:
+                print(f"[FamilyLedger] pre-restore backup failed: {type(exc).__name__}", flush=True)
+                raise HTTPException(503, "恢复前安全备份失败，已取消恢复")
+            # Quiesce sync writes, then swap DB + images as one unit.
+            # Images absent from the backup (e.g. deleted private
+            # receipts) are removed, not left behind for later backups.
+            # Any failure rolls back to the pre-restore DB and images.
+            old_db = os.path.join(tmp, "old.db")
+            old_images = os.path.join(tmp, "old_images")
+            had_db = os.path.isfile(DB_PATH)
+            try:
+                if had_db:
+                    src = sqlite3.connect(DB_PATH)
+                    dst = sqlite3.connect(old_db)
+                    try:
+                        src.backup(dst)
+                    finally:
+                        dst.close()
+                        src.close()
+                if os.path.isdir(IMAGE_DIR):
+                    os.replace(IMAGE_DIR, old_images)
+                os.makedirs(IMAGE_DIR, exist_ok=True)
+                for fname in os.listdir(new_images):
+                    shutil.copyfile(os.path.join(new_images, fname),
+                                    os.path.join(IMAGE_DIR, fname))
+                for suffix in ("", "-wal", "-shm"):
+                    try:
+                        os.remove(DB_PATH + suffix)
+                    except FileNotFoundError:
+                        pass
+                shutil.copyfile(db_tmp, DB_PATH)
+                init_db()
+            except Exception:
+                print("[FamilyLedger] restore failed, rolling back", flush=True)
+                for suffix in ("", "-wal", "-shm"):
+                    try:
+                        os.remove(DB_PATH + suffix)
+                    except FileNotFoundError:
+                        pass
+                if had_db and os.path.isfile(old_db):
+                    shutil.copyfile(old_db, DB_PATH)
+                shutil.rmtree(IMAGE_DIR, ignore_errors=True)
+                if os.path.isdir(old_images):
+                    os.replace(old_images, IMAGE_DIR)
+                else:
+                    os.makedirs(IMAGE_DIR, exist_ok=True)
+                raise HTTPException(500, "恢复失败，已回滚到恢复前数据")
+    finally:
+        _restoring.clear()
+        _restore_lock.release()
     return ("<html lang='zh'><meta charset='utf-8'><body style='font-family:sans-serif'>"
             "<p>恢复完成。手机配对与服务器身份已随备份迁移，可直接同步。</p>"
             "<a href='/admin'>返回</a></body></html>")
@@ -1102,6 +1285,7 @@ def phase2_pull(authorization: str | None = Header(default=None)):
 @app.post("/api/phase2/push")
 def phase2_push(payload: Phase2Push,
                 authorization: str | None = Header(default=None)):
+    _require_not_restoring()
     device = device_from_header(authorization)
     conn = db()
     applied = {"budgets": 0, "shopping": 0, "consumables": 0, "utilities": 0}

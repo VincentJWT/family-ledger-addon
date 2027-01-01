@@ -1,5 +1,5 @@
 name: Family Ledger
-version: "0.4.8"
+version: "0.4.9"
 slug: family_ledger
 description: 家庭账本服务器（小票同步、网页报表、Excel 导出），仅局域网
 url: https://github.com/VincentJWT/family-ledger-addon

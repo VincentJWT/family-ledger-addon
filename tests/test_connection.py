@@ -39,4 +39,13 @@ with tempfile.TemporaryDirectory() as tmp:
         assert paired.status_code == 200 and not app._pairing["hash"]
         assert paired.json()["server_id"] == sid
         assert paired.json()["token"] not in output.getvalue()
+        assert client.get("/health").json()["version"] == "0.4.9"
+        # Pairing brute-force guard: 5 bad codes lock the source out.
+        code = app._new_pairing_code()
+        bad = "000000" if code != "000000" else "111111"
+        for _ in range(5):
+            assert client.post("/pair", json={"code": bad,
+                               "user_name": "x"}).status_code == 403
+        assert client.post("/pair", json={"code": code,
+                           "user_name": "x"}).status_code == 429
     print(f"Connection tests passed, locked health check {elapsed:.3f}s")
